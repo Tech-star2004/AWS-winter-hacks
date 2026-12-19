@@ -1,0 +1,32 @@
+{
+  "1": {
+    "mae_model": 16.86,
+    "mae_persistence": 18.29,
+    "improvement_pct": 7.9,
+    "n": 2766
+  },
+  "3": {
+    "mae_model": 29.38,
+    "mae_persistence": 41.8,
+    "improvement_pct": 29.7,
+    "n": 2715
+  },
+  "6": {
+    "mae_model": 37.28,
+    "mae_persistence": 58.42,
+    "improvement_pct": 36.2,
+    "n": 2638
+  },
+  "9": {
+    "mae_model": 42.38,
+    "mae_persistence": 61.73,
+    "improvement_pct": 31.3,
+    "n": 2564
+  },
+  "12": {
+    "mae_model": 43.07,
+    "mae_persistence": 62.37,
+    "improvement_pct": 30.9,
+    "n": 2489
+  }
+}
