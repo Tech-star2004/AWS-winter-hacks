@@ -4,7 +4,7 @@
 
 Built for **Winter Hacks** (WeMakeDevs x AWS Builder Center, Bharat Builds Tour), 17-20 December 2026.
 
-**Live demo:** `<paste your Lambda Function URL here>`
+**Live demo:** `https://afzlgh3jjjof7v4cw63irhtzca0nafpz.lambda-url.ap-south-1.on.aws/`
 **Demo video:** `<paste your YouTube link here>`
 
 ---
