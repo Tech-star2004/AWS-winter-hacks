@@ -25,7 +25,8 @@ import xgboost as xgb
 from train_model import HORIZONS, station_frames
 
 BASE = "https://api.openaq.org/v3"
-MAX_AGE_H = 3.0          # a station older than this is "stale" and ignored
+MAX_AGE_H = 3.0          # a station whose last report is older than this is "stale" and ignored
+MAX_DATA_LAG_H = 8       # newest hourly bucket may trail the clock by this much (feed delay)
 LOOKBACK_H = 48          # hours of history needed for the 24h features
 CENTER = (28.6139, 77.2090)
 RADIUS_M = 25000
@@ -78,26 +79,35 @@ def fetch_locations():
 
 
 def fetch_recent(stations):
-    """Last ~48 hours of hourly PM2.5 for the given stations."""
+    """Last ~48 hours of PM2.5 for the given stations, averaged into hourly values.
+
+    We use OpenAQ's raw measurements, not its /hours endpoint, because the hourly
+    roll-up can trail the real data by half a day. Hours are aligned the same way as
+    the training data (hour starts at :30), and an hour needs at least 2 readings."""
     now = datetime.now(timezone.utc)
-    start = (now - timedelta(hours=LOOKBACK_H)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    start = (now - timedelta(hours=LOOKBACK_H + 2)).strftime("%Y-%m-%dT%H:%M:%SZ")
     end = now.strftime("%Y-%m-%dT%H:%M:%SZ")
     series = {}
     for st in stations.itertuples():
         try:
-            res = api_get(f"/sensors/{int(st.sensor_id)}/hours",
-                          {"datetime_from": start, "datetime_to": end, "limit": 100})["results"]
+            res = api_get(f"/sensors/{int(st.sensor_id)}/measurements",
+                          {"datetime_from": start, "datetime_to": end, "limit": 1000})["results"]
         except Exception as e:
             print("  failed:", st.name, e)
             continue
-        pts = {}
+        rows = []
         for m in res:
             ts = ((m.get("period") or {}).get("datetimeFrom") or {}).get("utc")
+            ts = ts or (m.get("datetime") or {}).get("utc")
             v = m.get("value")
             if ts and v is not None and 0 <= v <= 1500:
-                pts[pd.Timestamp(ts).floor("h")] = v
-        if pts:
-            series[st.location_id] = pd.Series(pts)
+                rows.append((pd.Timestamp(ts) - pd.Timedelta(minutes=30), v))
+        if rows:
+            s = pd.Series([v for _, v in rows], index=pd.DatetimeIndex([t for t, _ in rows]))
+            g = s.groupby(s.index.floor("h"))
+            hourly = g.mean()[g.count() >= 2]
+            if len(hourly):
+                series[st.location_id] = hourly
     return pd.DataFrame(series)
 
 
@@ -105,23 +115,28 @@ def make_wide(raw):
     end = pd.Timestamp.now(tz="UTC").floor("h")
     idx = pd.date_range(end - pd.Timedelta(hours=LOOKBACK_H), end, freq="h")
     wide = raw.reindex(idx)
-    wide = wide.interpolate(limit=3, limit_area="inside").ffill(limit=int(MAX_AGE_H))
-    return wide
+    return wide.interpolate(limit=3, limit_area="inside")
 
 
 def forecast_stations(wide, locs, model, features, metrics):
+    """Forecast from each station's own latest hour. Hourly data often trails the clock
+    by a few hours, so hour k from now uses the model's (k + lag)-hour-ahead prediction."""
     st = locs.set_index("location_id")[["lat", "lon"]]
     st = st.fillna(st.mean())
     mae_h = np.array([metrics[str(h)]["mae_model"] for h in HORIZONS])
     hours = np.arange(1, HORIZON_HOURS + 1)
     t_now = wide.index[-1]
 
-    base_rows = []
+    base_rows, lags = [], {}
     for f in station_frames(wide, st):
-        last = f.iloc[-1]
-        if pd.isna(last["pm"]) or pd.isna(last["lag24"]) or pd.isna(last["roll24"]):
-            continue                      # not enough recent history for this station
-        base_rows.append(last)
+        valid = f.dropna(subset=["pm", "lag24", "roll24"])
+        if valid.empty:
+            continue
+        lag = int((t_now - valid.index[-1]) / pd.Timedelta(hours=1))
+        if lag > MAX_DATA_LAG_H:
+            continue                      # newest hourly data is too old to forecast from
+        base_rows.append(valid.iloc[-1])
+        lags[valid.iloc[-1]["station"]] = lag
 
     out = {}
     if not base_rows:
@@ -136,9 +151,11 @@ def forecast_stations(wide, locs, model, features, metrics):
     X["pred"] = np.expm1(model.predict(X[features]))
     for sid, g in X.groupby("station"):
         g = g.sort_values("horizon")
-        pm = np.interp(hours, g["horizon"], g["pred"])
-        err = np.interp(hours, HORIZONS, mae_h)
-        out[sid] = {"now": float(g["pm"].iloc[0]),
+        lag = lags[sid]
+        ahead = hours + lag               # horizon needed for each hour from now
+        pm = np.interp(ahead, g["horizon"], g["pred"])
+        err = np.interp(ahead, HORIZONS, mae_h)
+        out[sid] = {"now": float(g["pm"].iloc[0]), "lag_hours": lag,
                     "pm25": [float(v) for v in pm],
                     "err": [float(v) for v in err]}
     return out, t_now
@@ -151,18 +168,30 @@ def haversine_km(lat1, lon1, lat2, lon2):
     return 6371 * 2 * math.asin(math.sqrt(a))
 
 
-def best_window(pm25, window):
-    means = [np.mean(pm25[i:i + window]) for i in range(len(pm25) - window + 1)]
-    i = int(np.argmin(means))
-    return i, float(means[i])
+def best_window(pm25, window, t_now_local=None, allowed=None):
+    """Lowest-average window. allowed=(first_hour, last_hour) in local time keeps
+    windows inside practice hours, e.g. (6, 20) means 06:00-20:00."""
+    best = None
+    for i in range(len(pm25) - window + 1):
+        if allowed and t_now_local is not None:
+            start = t_now_local + pd.Timedelta(hours=i + 1)
+            end = start + pd.Timedelta(hours=window)
+            first, last = allowed
+            if start.hour < first or (end - pd.Timedelta(minutes=1)).hour >= last \
+                    or end.date() != start.date():
+                continue
+        avg = float(np.mean(pm25[i:i + window]))
+        if best is None or avg < best[1]:
+            best = (i, avg)
+    return best
 
 
-def recommend(lat, lon, stations, window=2, k=3, max_km=15):
+def recommend(lat, lon, stations, window=2, k=3, max_km=15, t_now_local=None, allowed=None):
     """stations: list of dicts with name, lat, lon, age_hours, status, forecast (or None)."""
     for s in stations:
         s["km"] = haversine_km(lat, lon, s["lat"], s["lon"])
     nearest_any = min(stations, key=lambda s: s["km"])
-    usable = sorted([s for s in stations if s["status"] != "stale" and s["forecast"]],
+    usable = sorted([s for s in stations if s["status"] not in ("stale", "no_data") and s["forecast"]],
                     key=lambda s: s["km"])
     usable = [s for s in usable if s["km"] <= max_km][:k]
     if not usable:
@@ -172,17 +201,23 @@ def recommend(lat, lon, stations, window=2, k=3, max_km=15):
     w = w / w.sum()
     pm = sum(wi * np.array(s["forecast"]["pm25"]) for wi, s in zip(w, usable))
     err = sum(wi * np.array(s["forecast"]["err"]) for wi, s in zip(w, usable))
-    i, avg = best_window(pm, window)
+    found = best_window(pm, window, t_now_local, allowed)
+    if found is None:
+        return {"ok": False, "reason": "No practice-hours window in the next 12 hours."}
+    i, avg = found
 
     d = usable[0]["km"]
     confidence = "high" if d < 3 else "medium" if d < 7 else "low"
     skipped = None
-    if nearest_any["status"] == "stale":
+    if nearest_any["status"] in ("stale", "no_data"):
         age = nearest_any["age_hours"]
-        skipped = (f"Closest station {nearest_any['name']} ({nearest_any['km']:.1f} km) was ignored: "
-                   f"last reading {age / 24:.0f} days ago" if age and age > 48 else
-                   f"Closest station {nearest_any['name']} ({nearest_any['km']:.1f} km) was ignored: "
-                   f"last reading {age:.0f} h ago")
+        if nearest_any["status"] == "no_data":
+            why = "it has no recent hourly readings"
+        elif age > 48:
+            why = f"last reading {age / 24:.0f} days ago"
+        else:
+            why = f"last reading {age:.0f} h ago"
+        skipped = f"Closest station {nearest_any['name']} ({nearest_any['km']:.1f} km) was ignored: {why}"
     return {"ok": True, "start_hour": i + 1, "window_hours": window,
             "avg_pm25": round(avg, 0), "category": category(avg),
             "typical_error": round(float(np.mean(err[i:i + window])), 0),
@@ -195,7 +230,7 @@ def recommend(lat, lon, stations, window=2, k=3, max_km=15):
             "curve": [round(float(v), 0) for v in pm]}
 
 
-def run(lat, lon, window):
+def run(lat, lon, window, allowed=(6, 20)):
     model = xgb.XGBRegressor()
     model.load_model("model/pm25_xgb.json")
     features = json.load(open("model/features.json"))
@@ -213,23 +248,32 @@ def run(lat, lon, window):
     wide = make_wide(raw)
     fc, t_now = forecast_stations(wide, locs, model, features, metrics)
 
+    lags = sorted(v["lag_hours"] for v in fc.values())
+    print(f"{raw.shape[1]} stations returned data, {len(fc)} usable for forecasting"
+          + (f" (data trails the clock by {lags[0]} to {lags[-1]} h, median {lags[len(lags)//2]} h)" if lags else ""))
+
     stations = []
     for r in locs.itertuples():
         age = float(r.age_hours)
-        status = "stale" if age > MAX_AGE_H else ("fresh" if age <= 1.5 else "delayed")
+        if age > MAX_AGE_H:
+            status = "stale"
+        elif r.location_id not in fc:
+            status = "no_data"
+        else:
+            status = "fresh" if age <= 1.5 else "delayed"
         stations.append({"id": int(r.location_id), "name": r.name, "lat": float(r.lat),
                          "lon": float(r.lon), "age_hours": age, "status": status,
                          "forecast": fc.get(r.location_id)})
 
-    rec = recommend(lat, lon, stations, window)
     local_now = t_now.tz_convert("Asia/Kolkata")
+    rec = recommend(lat, lon, stations, window, t_now_local=local_now, allowed=allowed)
     print(f"\nForecast made at {local_now:%d %b %H:%M} IST for ({lat}, {lon})")
     if not rec["ok"]:
         print(rec["reason"])
     else:
         start = local_now + pd.Timedelta(hours=rec["start_hour"])
         end = start + pd.Timedelta(hours=rec["window_hours"])
-        print(f"Best {rec['window_hours']}-hour window: {start:%a %H:%M} to {end:%H:%M} IST")
+        print(f"Best {rec['window_hours']}-hour practice window: {start:%a %H:%M} to {end:%H:%M} IST")
         print(f"  expected PM2.5 {rec['avg_pm25']:.0f} ug/m3 (+/- {rec['typical_error']:.0f}), "
               f"{rec['category']}; right now about {rec['now_estimate']:.0f}")
         print(f"  confidence: {rec['confidence']}")
@@ -251,5 +295,7 @@ if __name__ == "__main__":
     ap.add_argument("--lat", type=float, default=CENTER[0])
     ap.add_argument("--lon", type=float, default=CENTER[1])
     ap.add_argument("--window", type=int, default=2)
+    ap.add_argument("--hours", default="6-20", help="practice hours, e.g. 6-20 (use 0-24 for any time)")
     a = ap.parse_args()
-    run(a.lat, a.lon, a.window)
+    lo, hi = (int(x) for x in a.hours.split("-"))
+    run(a.lat, a.lon, a.window, (lo, hi))
